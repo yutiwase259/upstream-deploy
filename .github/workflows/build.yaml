@@ -50,14 +50,18 @@ jobs:
           text = constants.read_text()
 
           # Set the hostname used by this deployment.
-          text, count = re.subn(
-              r"(?m)^(\s*hostname:\s*)['\"][^'\"]*['\"]",
+          text, hostname_count = re.subn(
+              r"(hostname\s*:\s*)['\"][^'\"]*['\"]",
               r"\1'https://fmhy.xyz'",
               text,
               count=1,
           )
-          if count != 1:
-              raise SystemExit(f"Could not find hostname setting in {constants}")
+          if hostname_count != 1:
+              raise SystemExit(
+                  f"Expected hostname property not found in {constants}; "
+                  "no customization files were written."
+              )
+
 
           # Point the SFW link to fmhy.net instead of the current hosted SFW copy.
           old_sfw_url = "https://fmhy.vencat.dev"
