@@ -1,0 +1,115 @@
+name: Build and publish website
+
+on:
+  schedule:
+    - cron: "37 6-8,18,20,22 * * *" 
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clone FMHY
+        run: |
+          git clone --depth 1 --branch main \
+            https://github.com/fmhy/edit.git \
+            "$RUNNER_TEMP/site"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 25.2.1
+
+      - name: Install dependencies
+        working-directory: ${{ runner.temp }}/site
+        run: pnpm install --frozen-lockfile
+
+      - name: Customize site
+        working-directory: ${{ runner.temp }}/site
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          constants = Path("docs/.vitepress/constants.ts")
+          text = constants.read_text()
+
+          # Set the hostname used by this deployment.
+          text, count = re.subn(
+              r"(?m)^(\s*hostname:\s*)['\"][^'\"]*['\"]",
+              r"\1'https://fmhy.xyz'",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Could not find hostname setting in {constants}")
+
+          # Point the SFW link to fmhy.net instead of the current hosted SFW copy.
+          old_sfw_url = "https://fmhy.vencat.dev"
+          if old_sfw_url not in text:
+              raise SystemExit(
+                  f"Expected SFW URL {old_sfw_url!r} not found in {constants}"
+              )
+          text = text.replace(old_sfw_url, "https://fmhy.net")
+
+          constants.write_text(text)
+
+          # Add the collection button to the homepage actions.
+          homepage = Path("docs/index.md")
+          home = homepage.read_text()
+          if "Browse Collection" not in home:
+              marker = "  actions:\n"
+              if marker not in home:
+                  raise SystemExit(
+                      f"Could not find homepage actions block in {homepage}"
+                  )
+              home = home.replace(
+                  marker,
+                  marker
+                  + "    - theme: brand\n"
+                  + "      text: Browse Collection\n"
+                  + "      link: /privacy\n",
+                  1,
+              )
+              homepage.write_text(home)
+          PY
+
+      - name: Build static site
+        working-directory: ${{ runner.temp }}/site
+        env:
+          FMHY_BUILD_NSFW: "false"
+          FMHY_BUILD_API: "false"
+          NODE_OPTIONS: "--max-old-space-size=8192"
+        run: pnpm docs:build --base / --workspace-concurrency=1
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site/docs/.vitepress/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
