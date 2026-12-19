@@ -1,9 +1,9 @@
-name: Build and publish website
+name: Build and deploy FMHY
 
 on:
-  schedule:
-    - cron: "37 6-8,18,20,22 * * *" 
   workflow_dispatch:
+  schedule:
+    - cron: "37 6-8,18,20,22 * * *"
 
 permissions:
   contents: read
@@ -19,101 +19,120 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Clone FMHY
-        run: |
-          git clone --depth 1 --branch main \
-            https://github.com/fmhy/edit.git \
-            "$RUNNER_TEMP/site"
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+      - name: Check out upstream FMHY
+        uses: actions/checkout@v4
         with:
-          version: 10.12.2
+          repository: fmhy/edit
+          ref: main
+          path: upstream
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 25.2.1
+          node-version: "25.2.1"
+          cache: ""
 
-      - name: Install dependencies
-        working-directory: ${{ runner.temp }}/site
-        run: pnpm install --frozen-lockfile
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "10.12.2"
 
-      - name: Customize site
-        working-directory: ${{ runner.temp }}/site
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          constants = Path("docs/.vitepress/constants.ts")
-          text = constants.read_text()
-
-          # Set the hostname used by this deployment.
-          text, hostname_count = re.subn(
-              r"(hostname\s*:\s*)['\"][^'\"]*['\"]",
-              r"\1'https://fmhy.xyz'",
-              text,
-              count=1,
-          )
-          if hostname_count != 1:
-              raise SystemExit(
-                  f"Expected hostname property not found in {constants}; "
-                  "no customization files were written."
-              )
-
-
-          # Point the SFW link to fmhy.net instead of the current hosted SFW copy.
-          old_sfw_url = "https://fmhy.vencat.dev"
-          if old_sfw_url not in text:
-              raise SystemExit(
-                  f"Expected SFW URL {old_sfw_url!r} not found in {constants}"
-              )
-          text = text.replace(old_sfw_url, "https://fmhy.net")
-
-          constants.write_text(text)
-
-          # Add the collection button to the homepage actions.
-          homepage = Path("docs/index.md")
-          home = homepage.read_text()
-          if "Browse Collection" not in home:
-              marker = "  actions:\n"
-              if marker not in home:
-                  raise SystemExit(
-                      f"Could not find homepage actions block in {homepage}"
-                  )
-              home = home.replace(
-                  marker,
-                  marker
-                  + "    - theme: brand\n"
-                  + "      text: Browse Collection\n"
-                  + "      link: /privacy\n",
-                  1,
-              )
-              homepage.write_text(home)
-          PY
-
-      - name: Build static site
-        working-directory: ${{ runner.temp }}/site
+      - name: Customize and build
+        working-directory: upstream
         env:
           FMHY_BUILD_NSFW: "false"
           FMHY_BUILD_API: "false"
           NODE_OPTIONS: "--max-old-space-size=8192"
-        run: pnpm docs:build --base / --workspace-concurrency=1
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          shared_path = Path("docs/.vitepress/shared.ts")
+          home_path = Path("docs/index.md")
+
+          if not shared_path.is_file():
+              sys.exit(f"Missing expected file: {shared_path}")
+
+          shared = shared_path.read_text(encoding="utf-8")
+          sfw_entry = "{ text: '🕊️ SFW FMHY', link: 'https://fmhy.vencat.dev/other/backups#sfw-instances' }"
+
+          # Per the requested fallback behavior, no matching SFW entry means
+          # skip every customization and continue with upstream files unchanged.
+          if sfw_entry not in shared:
+              print("SFW entry not found; skipping all customizations.")
+          else:
+              hostname = "hostname: 'https://fmhy.net'"
+              if hostname not in shared:
+                  sys.exit("SFW entry exists, but the expected hostname setting is missing.")
+
+              shared = shared.replace(
+                  hostname,
+                  "hostname: 'https://fmhy.xyz'",
+                  1,
+              )
+              shared = shared.replace(
+                  sfw_entry,
+                  "{ text: 'Official site', link: 'https://fmhy.net/other/backups#sfw-instances' }",
+                  1,
+              )
+              shared_path.write_text(shared, encoding="utf-8")
+
+              if not home_path.is_file():
+                  sys.exit(f"SFW entry exists, but homepage file is missing: {home_path}")
+
+              home = home_path.read_text(encoding="utf-8")
+
+              # Add the requested button as another item in the VitePress
+              # hero actions list. Require frontmatter and an existing actions key.
+              frontmatter = re.match(r"\A(---\s*\n)(.*?)(\n---\s*\n)", home, re.S)
+              if not frontmatter:
+                  sys.exit("Could not find YAML frontmatter in docs/index.md.")
+
+              yaml = frontmatter.group(2)
+              actions = re.search(
+                  r"(?m)^actions:\s*\n((?:(?:[ \t]+.*)?\n)*)",
+                  yaml,
+              )
+              if not actions:
+                  sys.exit("Could not find an actions list in docs/index.md frontmatter.")
+
+              if "link: /privacy" not in actions.group(1):
+                  indent_match = re.search(r"(?m)^([ \t]+)-\s+", actions.group(1))
+                  if not indent_match:
+                      sys.exit("Could not determine indentation for homepage actions.")
+                  indent = indent_match.group(1)
+                  new_action = (
+                      f"{indent}- theme: alt\n"
+                      f"{indent}  text: Browse Collection\n"
+                      f"{indent}  link: /privacy\n"
+                  )
+                  insert_at = frontmatter.start(2) + actions.end(1)
+                  home = home[:insert_at] + new_action + home[insert_at:]
+                  home_path.write_text(home, encoding="utf-8")
+
+          PY
+
+          pnpm install --frozen-lockfile
+          pnpm build
+
+          mkdir -p "$RUNNER_TEMP/site"
+          cp -a docs/.vitepress/dist/. "$RUNNER_TEMP/site/"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Add custom domain
+        run: echo "fmhy.xyz" > "$RUNNER_TEMP/site/CNAME"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: ${{ runner.temp }}/site/docs/.vitepress/dist
+          path: ${{ runner.temp }}/site
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
-    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
